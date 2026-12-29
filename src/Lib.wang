@@ -8,6 +8,15 @@ pub interface Migrator {
     fn Apply(fromVersion: int64, toVersion: int64, payload: string) -> string;
 }
 
+// The registration retains the original callback, including its mutable state.
+class MigratorRef { value: Migrator; }
+class MigratorBinding implements Migrator {
+    target: Rc<MigratorRef>;
+    pub fn Apply(fromVersion: int64, toVersion: int64, payload: string) -> string {
+        return self.target.Get().value.Apply(fromVersion, toVersion, payload);
+    }
+}
+
 pub class Slot {
     Id: string;
     Version: int64;
@@ -30,7 +39,14 @@ pub class SlotInfo {
     Bytes: int32;
 }
 
+// Keep the public list view and live lookup handles on one shared backing store.
+class StoreRegistry {
+    Slots: List<Slot>;
+}
+class StorePin { owner: Rc<StoreRegistry>; }
+
 pub class Store {
+    registry: StorePin;
     Slots: List<Slot>;
     Migrations: List<Migration>;
     CurrentVersion: int64;
@@ -39,11 +55,113 @@ pub class Store {
     AutoCursor: int32;
     NextSequence: int64;
     LastError: string;
+
+    fn WriteSlot(id: string, payload: string) -> bool {
+        self.LastError = "";
+        if (id == "") { self.LastError = "bad_slot_id"; return false; }
+        if (!ValidObject(payload)) { self.LastError = "invalid_payload"; return false; }
+        const existing = FindSlot(self, id);
+        if (existing.Id == "") {
+            if (self.MaxSlots > 0 && self.Slots.Len() >= self.MaxSlots) { self.LastError = "slots_full"; return false; }
+            self.Slots.Push(new Slot { Id: id, Version: self.CurrentVersion, Payload: payload, Checksum: Checksum(payload), Sequence: self.NextSequence });
+        } else {
+            existing.Version = self.CurrentVersion;
+            existing.Payload = payload;
+            existing.Checksum = Checksum(payload);
+            existing.Sequence = self.NextSequence;
+        }
+        self.NextSequence += 1;
+        return true;
+    }
+
+    fn ReadSlot(id: string) -> string {
+        self.LastError = "";
+        const sl = FindSlot(self, id);
+        if (sl.Id == "") { self.LastError = "missing_slot"; return ""; }
+        if (sl.Checksum != Checksum(sl.Payload)) { self.LastError = "corrupt"; return ""; }
+        if (!ValidObject(sl.Payload)) { self.LastError = "invalid_payload"; return ""; }
+        return sl.Payload;
+    }
+
+    fn DeleteSlot(id: string) -> bool {
+        self.LastError = "";
+        var i: int32 = 0;
+        while (i < self.Slots.Len()) {
+            if (self.Slots.Get(i).Id == id) { self.Slots.Remove(i); return true; }
+            i += 1;
+        }
+        self.LastError = "missing_slot";
+        return false;
+    }
+
+    fn AddMigration(fromVersion: int64, toVersion: int64, handler: Migrator) -> bool {
+        if (fromVersion < 0 || toVersion <= fromVersion) { return false; }
+        var i: int32 = 0;
+        while (i < self.Migrations.Len()) {
+            if (self.Migrations.Get(i).From == fromVersion) { return false; }
+            i += 1;
+        }
+        self.Migrations.Push(new Migration { From: fromVersion, To: toVersion, Handler: new MigratorBinding { target: Rc.New(new MigratorRef { value: handler }) } });
+        return true;
+    }
+
+    fn MigrateSlot(id: string) -> bool {
+        self.LastError = "";
+        const sl = FindSlot(self, id);
+        if (sl.Id == "") { self.LastError = "missing_slot"; return false; }
+        if (sl.Version > self.CurrentVersion) { self.LastError = "future_version"; return false; }
+        if (sl.Checksum != Checksum(sl.Payload)) { self.LastError = "corrupt"; return false; }
+        var guard: int32 = 0;
+        while (sl.Version < self.CurrentVersion && guard < 64) {
+            const mi: int32 = FindMigrationIndex(self, sl.Version);
+            if (mi < 0) { self.LastError = "no_migration"; return false; }
+            const m = self.Migrations.Get(mi);
+            const next: string = m.Handler.Apply(m.From, m.To, sl.Payload);
+            if (!ValidObject(next)) { self.LastError = "migration_failed"; return false; }
+            sl.Payload = next;
+            sl.Checksum = Checksum(next);
+            sl.Version = m.To;
+            guard += 1;
+        }
+        if (sl.Version != self.CurrentVersion) { self.LastError = "no_migration"; return false; }
+        return true;
+    }
+
+    fn SaveAuto(payload: string) -> string {
+        self.LastError = "";
+        if (self.AutoSlots <= 0) { self.LastError = "no_auto_slots"; return ""; }
+        const idx: int32 = self.AutoCursor % self.AutoSlots;
+        const id: string = "auto:" + ToString(idx);
+        if (!WriteSlot(self, id, payload)) { return ""; }
+        self.AutoCursor = (idx + 1) % self.AutoSlots;
+        return id;
+    }
+
+    fn LoadConfig(json: string) -> bool {
+        self.LastError = "";
+        const d = wjson.Parse(json);
+        if (!d.Ok) { self.LastError = "invalid_json"; return false; }
+        if (wjson.KindOf(d.Root) != "object") { self.LastError = "not_object"; return false; }
+        if (!wjson.HasKey(d.Root, "currentVersion")) { self.LastError = "missing_current_version"; return false; }
+        const cv: int64 = wjson.AsInt(wjson.Get(d.Root, "currentVersion"));
+        if (cv < 0) { self.LastError = "bad_current_version"; return false; }
+        var ms: int32 = self.MaxSlots;
+        if (wjson.HasKey(d.Root, "maxSlots")) { ms = wjson.AsInt(wjson.Get(d.Root, "maxSlots")) as int32; }
+        if (ms < 0) { self.LastError = "bad_max_slots"; return false; }
+        var autoCount: int32 = self.AutoSlots;
+        if (wjson.HasKey(d.Root, "autoSlots")) { autoCount = wjson.AsInt(wjson.Get(d.Root, "autoSlots")) as int32; }
+        if (autoCount < 0) { self.LastError = "bad_auto_slots"; return false; }
+        self.CurrentVersion = cv;
+        self.MaxSlots = ms;
+        self.AutoSlots = autoCount;
+        return true;
+    }
 }
 
 pub fn New(currentVersion: int64, maxSlots: int32, autoSlots: int32) -> Store {
-    return new Store {
-        Slots: List.New(), Migrations: List.New(), CurrentVersion: currentVersion,
+    const registry = new StorePin { owner: Rc.New(new StoreRegistry { Slots: List.New() }) };
+    return new Store { registry: registry,
+        Slots: registry.owner.Get().Slots, Migrations: List.New(), CurrentVersion: currentVersion,
         MaxSlots: maxSlots, AutoSlots: autoSlots, AutoCursor: 0, NextSequence: 1, LastError: ""
     };
 }
@@ -81,7 +199,7 @@ fn CharCode(ch: string) -> int32 {
 pub fn FindSlot(s: Store, id: string) -> Slot {
     var i: int32 = 0;
     while (i < s.Slots.Len()) {
-        const sl = s.Slots.Get(i);
+        const sl = s.registry.owner.Get().Slots.Get(i);
         if (sl.Id == id) { return sl; }
         i += 1;
     }
@@ -102,54 +220,13 @@ fn ValidObject(payload: string) -> bool {
     return d.Ok && wjson.KindOf(d.Root) == "object";
 }
 
-pub fn WriteSlot(s: Store, id: string, payload: string) -> bool {
-    s.LastError = "";
-    if (id == "") { s.LastError = "bad_slot_id"; return false; }
-    if (!ValidObject(payload)) { s.LastError = "invalid_payload"; return false; }
-    const existing = FindSlot(s, id);
-    if (existing.Id == "") {
-        if (s.MaxSlots > 0 && s.Slots.Len() >= s.MaxSlots) { s.LastError = "slots_full"; return false; }
-        s.Slots.Push(new Slot { Id: id, Version: s.CurrentVersion, Payload: payload, Checksum: Checksum(payload), Sequence: s.NextSequence });
-    } else {
-        existing.Version = s.CurrentVersion;
-        existing.Payload = payload;
-        existing.Checksum = Checksum(payload);
-        existing.Sequence = s.NextSequence;
-    }
-    s.NextSequence += 1;
-    return true;
-}
+pub fn WriteSlot(s: Store, id: string, payload: string) -> bool { return s.WriteSlot(id, payload); }
 
-pub fn ReadSlot(s: Store, id: string) -> string {
-    s.LastError = "";
-    const sl = FindSlot(s, id);
-    if (sl.Id == "") { s.LastError = "missing_slot"; return ""; }
-    if (sl.Checksum != Checksum(sl.Payload)) { s.LastError = "corrupt"; return ""; }
-    if (!ValidObject(sl.Payload)) { s.LastError = "invalid_payload"; return ""; }
-    return sl.Payload;
-}
+pub fn ReadSlot(s: Store, id: string) -> string { return s.ReadSlot(id); }
 
-pub fn DeleteSlot(s: Store, id: string) -> bool {
-    s.LastError = "";
-    var i: int32 = 0;
-    while (i < s.Slots.Len()) {
-        if (s.Slots.Get(i).Id == id) { s.Slots.Remove(i); return true; }
-        i += 1;
-    }
-    s.LastError = "missing_slot";
-    return false;
-}
+pub fn DeleteSlot(s: Store, id: string) -> bool { return s.DeleteSlot(id); }
 
-pub fn AddMigration(s: Store, fromVersion: int64, toVersion: int64, handler: Migrator) -> bool {
-    if (fromVersion < 0 || toVersion <= fromVersion) { return false; }
-    var i: int32 = 0;
-    while (i < s.Migrations.Len()) {
-        if (s.Migrations.Get(i).From == fromVersion) { return false; }
-        i += 1;
-    }
-    s.Migrations.Push(new Migration { From: fromVersion, To: toVersion, Handler: handler });
-    return true;
-}
+pub fn AddMigration(s: Store, fromVersion: int64, toVersion: int64, handler: Migrator) -> bool { return s.AddMigration(fromVersion, toVersion, handler); }
 
 fn FindMigrationIndex(s: Store, fromVersion: int64) -> int32 {
     var i: int32 = 0;
@@ -160,54 +237,8 @@ fn FindMigrationIndex(s: Store, fromVersion: int64) -> int32 {
     return -1;
 }
 
-pub fn MigrateSlot(s: Store, id: string) -> bool {
-    s.LastError = "";
-    const sl = FindSlot(s, id);
-    if (sl.Id == "") { s.LastError = "missing_slot"; return false; }
-    if (sl.Version > s.CurrentVersion) { s.LastError = "future_version"; return false; }
-    if (sl.Checksum != Checksum(sl.Payload)) { s.LastError = "corrupt"; return false; }
-    var guard: int32 = 0;
-    while (sl.Version < s.CurrentVersion && guard < 64) {
-        const mi: int32 = FindMigrationIndex(s, sl.Version);
-        if (mi < 0) { s.LastError = "no_migration"; return false; }
-        const m = s.Migrations.Get(mi);
-        const next: string = m.Handler.Apply(m.From, m.To, sl.Payload);
-        if (!ValidObject(next)) { s.LastError = "migration_failed"; return false; }
-        sl.Payload = next;
-        sl.Checksum = Checksum(next);
-        sl.Version = m.To;
-        guard += 1;
-    }
-    if (sl.Version != s.CurrentVersion) { s.LastError = "no_migration"; return false; }
-    return true;
-}
+pub fn MigrateSlot(s: Store, id: string) -> bool { return s.MigrateSlot(id); }
 
-pub fn SaveAuto(s: Store, payload: string) -> string {
-    s.LastError = "";
-    if (s.AutoSlots <= 0) { s.LastError = "no_auto_slots"; return ""; }
-    const idx: int32 = s.AutoCursor % s.AutoSlots;
-    const id: string = "auto:" + ToString(idx);
-    if (!WriteSlot(s, id, payload)) { return ""; }
-    s.AutoCursor = (idx + 1) % s.AutoSlots;
-    return id;
-}
+pub fn SaveAuto(s: Store, payload: string) -> string { return s.SaveAuto(payload); }
 
-pub fn LoadConfig(s: Store, json: string) -> bool {
-    s.LastError = "";
-    const d = wjson.Parse(json);
-    if (!d.Ok) { s.LastError = "invalid_json"; return false; }
-    if (wjson.KindOf(d.Root) != "object") { s.LastError = "not_object"; return false; }
-    if (!wjson.HasKey(d.Root, "currentVersion")) { s.LastError = "missing_current_version"; return false; }
-    const cv: int64 = wjson.AsInt(wjson.Get(d.Root, "currentVersion"));
-    if (cv < 0) { s.LastError = "bad_current_version"; return false; }
-    var ms: int32 = s.MaxSlots;
-    if (wjson.HasKey(d.Root, "maxSlots")) { ms = wjson.AsInt(wjson.Get(d.Root, "maxSlots")) as int32; }
-    if (ms < 0) { s.LastError = "bad_max_slots"; return false; }
-    var autoCount: int32 = s.AutoSlots;
-    if (wjson.HasKey(d.Root, "autoSlots")) { autoCount = wjson.AsInt(wjson.Get(d.Root, "autoSlots")) as int32; }
-    if (autoCount < 0) { s.LastError = "bad_auto_slots"; return false; }
-    s.CurrentVersion = cv;
-    s.MaxSlots = ms;
-    s.AutoSlots = autoCount;
-    return true;
-}
+pub fn LoadConfig(s: Store, json: string) -> bool { return s.LoadConfig(json); }
